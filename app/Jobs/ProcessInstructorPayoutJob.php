@@ -48,6 +48,74 @@ class ProcessInstructorPayoutJob implements ShouldQueue
     // -------------------------------------------------------------------------
 
     public function handle(PaymentProviderInterface $provider): void
+{
+    // ── المرحلة 1: قفل وتحقق من الـ status (جوه transaction) ──────────
+    $action = null;
+
+    DB::transaction(function () use (&$action) {
+        $payout = Payout::lockForUpdate()->findOrFail($this->payoutId);
+
+        $action = match ($payout->status) {
+            PayoutStatus::Paid       => 'skip',
+            PayoutStatus::Failed     => 'skip',
+            PayoutStatus::Processing => 'recover',
+            PayoutStatus::Unknown    => 'recover',
+            PayoutStatus::Pending    => 'pay',
+        };
+
+        if ($action === 'pay') {
+            $payout->update([
+                'status'       => PayoutStatus::Processing,
+                'initiated_at' => now(),
+            ]);
+        }
+    });
+
+    if ($action === 'skip') {
+        return;
+    }
+
+    // ── المرحلة 2: Network call برة الـ transaction ────────────────────
+    $payout = Payout::findOrFail($this->payoutId);
+
+    if ($action === 'recover') {
+        $this->recoverProcessingPayout($payout, $provider);
+        return;
+    }
+
+    // action === 'pay'
+    try {
+        $response = $provider->pay(
+            $payout->idempotency_key,
+            $payout->amount_cents,
+            $payout->instructor->payment_account ?? '',
+        );
+    } catch (PaymentTimeoutException $e) {
+        $payout->update([
+            'status'   => PayoutStatus::Unknown,
+            'metadata' => ['error' => $e->getMessage()],
+        ]);
+        Log::warning('ProcessInstructorPayoutJob: timeout → unknown.', [
+            'payout_id' => $payout->id,
+            'error'     => $e->getMessage(),
+        ]);
+        return;
+    } catch (PaymentFailedException $e) {
+        $payout->update([
+            'status'   => PayoutStatus::Failed,
+            'metadata' => ['error' => $e->getMessage()],
+        ]);
+        Log::error('ProcessInstructorPayoutJob: permanent failure.', [
+            'payout_id' => $payout->id,
+            'error'     => $e->getMessage(),
+        ]);
+        return;
+    }
+
+    // ── المرحلة 3: سجّل النجاح ─────────────────────────────────────────
+    $this->applySuccess($payout, $response);
+}
+    /*public function handle(PaymentProviderInterface $provider): void
     {
         DB::transaction(function () use ($provider) {
             // ── STEP 1: Load payout with a row-level lock ─────────────────────
@@ -76,6 +144,7 @@ class ProcessInstructorPayoutJob implements ShouldQueue
                         'payout_id'       => $payout->id,
                         'idempotency_key' => $payout->idempotency_key,
                     ]);
+                    $this->recoverProcessingPayout($payout, $provider);
                     return;
 
                 case PayoutStatus::Pending:
@@ -134,7 +203,7 @@ class ProcessInstructorPayoutJob implements ShouldQueue
         }
 
         $this->applySuccess($payout, $response);
-    }
+    }*/
 
     // -------------------------------------------------------------------------
     // Recovery
